@@ -31,16 +31,23 @@ DESCRIPTION = """
   播完该句末块后整条插入，每处句末至多一条。
 * 领块凭 `request_id`：同一请求号只在首次领到音块时推进播出进度，
   之后重放同一字节与同一全局播出序号 `seq`（`seq` 全局连续，从 0 开始）。
-* 缺块返回 `waiting`（不绑定请求号、不推进进度）；全部领完返回 `ended`。
+* 缺块返回 `waiting`（不绑定请求号、不推进进度）；不会越过缺块抢先发放
+  挂在后面句末上的更正，更正只在锚点句末块领出后才开始；全部领完返回 `ended`。
+* 封口要求主节目块号从 0 起连续，且 `expected_blocks`（若填写）与实传块数一致；
+  被拒后已传音块保留，仍可补传后再封口。
+* 旧版跳号错封的场次在升级启动时自动回退为未封口，可在原场次补齐再封口。
 * 首块领取前可撤回；领块与撤回按受理先后串行处理。
 * 状态、回执全部落在 SQLite，重启后同请求号仍领回原字节和原序号。
 
 ## /docs 演示流程
 1. `POST /broadcasts` 建播出；
 2. `POST /broadcasts/{id}/blocks` 逐块上传主节目（句末块置 `is_sentence_end=true`）；
+   可只传块 0 和块 2 制造缺块，先 `POST /seal` 观察 409（封口被拒、内容保留），
+   再补传块 1 后重新封口；
 3. `POST /broadcasts/{id}/corrections` 在句末处挂更正（可在任意上传阶段提交）；
-4. `POST /broadcasts/{id}/seal` 封口；
-5. `POST /broadcasts/{id}/pull` 用不同 `request_id` 逐块领取，观察插播与续播；
+4. `POST /broadcasts/{id}/seal` 封口（块号须从 0 连续，`expected_blocks` 须与实传相符）；
+5. `POST /broadcasts/{id}/pull` 用不同 `request_id` 逐块领取，观察缺块 waiting、
+   句末后的插播与续播；
 6. 重复同一 `request_id` 验证重放；`GET /broadcasts/{id}` 查进度；
 7. 新播出可演示 `waiting` 与撤回。
 """

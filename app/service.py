@@ -7,6 +7,19 @@
 * 锁内用 BEGIN IMMEDIATE 事务，SQLite WAL 保证写入串行与崩溃一致性；
 * 锁与事务只覆盖"决策+落库"，响应字节在事务提交后才返回，
   因此下载尚未结束时，其他请求仍可领后续块或撤回。
+
+封口与缺块
+----------
+* 封口要求主节目块号从 0 起连续，填写 expected_blocks 时还须与实传块数一致；
+  拒绝时只回滚封口事务，已传音块保留，补传后可再次封口。
+* 领块轮到缺失主块时只报 waiting，绝不越过缺块抢先发放挂在后面的更正；
+  更正只在锚点句末块实际发出后由游标推进逻辑激活。
+
+升级迁移
+--------
+旧版本允许跳号封口。服务打开库时执行一次幂等对账：未撤回且主块不连续的
+封口场次回退为未封口（记 legacy_seal_reopened 事件），数据、游标、回执保留；
+已处于 correction 阶段的场次继续先把更正余块领完，接回主节目时不重复插播。
 """
 
 from __future__ import annotations
@@ -34,6 +47,49 @@ class BroadcastService:
     def open(self) -> None:
         self._conn = connect(self.db_path)
         init_db(self._conn)
+        self._reconcile_legacy_seals()
+
+    def _reconcile_legacy_seals(self) -> None:
+        """旧版本只比对块数、允许跳号封口（错封场次）。
+
+        升级启动时把"主块未从 0 连续传齐"的封口回退为未封口：
+        已传内容、回执与游标一律保留，可在原场次补齐缺块后重新封口。
+        本来就连续的正常封口不受影响。幂等，可重复执行。
+        """
+        conn = self.conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            sealed_rows = conn.execute(
+                "SELECT id FROM broadcasts WHERE sealed = 1 AND withdrawn = 0"
+            ).fetchall()
+            for row in sealed_rows:
+                bid = row["id"]
+                indices = [
+                    r["block_index"]
+                    for r in conn.execute(
+                        "SELECT block_index FROM blocks"
+                        " WHERE broadcast_id = ? ORDER BY block_index",
+                        (bid,),
+                    ).fetchall()
+                ]
+                if indices and self._first_index_gap(indices) is None:
+                    continue  # 块号 0..n-1 齐全连续：合法封口，保持
+                conn.execute(
+                    "UPDATE broadcasts SET sealed = 0 WHERE id = ?", (bid,)
+                )
+                self._log_event(
+                    conn,
+                    "legacy_seal_reopened",
+                    {
+                        "reason": "main blocks not contiguous from 0",
+                        "uploaded_indices": indices,
+                    },
+                    broadcast_id=bid,
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
     def close(self) -> None:
         if self._conn is not None:
@@ -301,10 +357,29 @@ class BroadcastService:
                 if bc["sealed"]:
                     self.conn.execute("ROLLBACK")
                     raise DBError(409, "播出已经封口")
-                count = self.conn.execute(
-                    "SELECT COUNT(*) AS c FROM blocks WHERE broadcast_id = ?",
-                    (broadcast_id,),
-                ).fetchone()["c"]
+                indices = [
+                    r["block_index"]
+                    for r in self.conn.execute(
+                        "SELECT block_index FROM blocks"
+                        " WHERE broadcast_id = ? ORDER BY block_index",
+                        (broadcast_id,),
+                    ).fetchall()
+                ]
+                count = len(indices)
+                # 封口硬条件：主节目块号必须从 0 起连续，不允许跳号/缺块，
+                # 也不允许空节目封口（没有块号 0 即不满足"从 0 连续"）。
+                # 被拒时只回滚事务，已上传的音块全部保留，仍可补传后再封口。
+                if count == 0:
+                    self.conn.execute("ROLLBACK")
+                    raise DBError(409, "主节目还没有任何音块，不能封口")
+                gap = self._first_index_gap(indices)
+                if gap is not None:
+                    self.conn.execute("ROLLBACK")
+                    raise DBError(
+                        409,
+                        f"主节目块号必须从 0 连续，缺少块 {gap}"
+                        f"（已传块号：{indices}），请补传后再封口",
+                    )
                 if expected_blocks is not None and expected_blocks != count:
                     self.conn.execute("ROLLBACK")
                     raise DBError(
@@ -503,18 +578,11 @@ class BroadcastService:
             (broadcast_id, idx),
         ).fetchone()
         if block is None:
-            if bc["sealed"]:
-                # 主节目耗尽：检查尚未播出的尾随更正
-                corr = self.conn.execute(
-                    "SELECT id FROM corrections"
-                    " WHERE broadcast_id = ? AND state = 'pending'"
-                    " ORDER BY after_index, submitted_seq",
-                    (broadcast_id,),
-                ).fetchone()
-                if corr is not None:
-                    self._activate_correction(corr["id"])
-                    return self._next_available(self._refresh(bc))
-            return None  # 缺块，等待上传
+            # 轮到的主块缺失：无论是否封口都只报等待，绝不能越过缺块
+            # 去抢先领取挂在后面句末上的更正；更正只能在其锚点句末块
+            # 实际发出后由 _advance_cursor 激活（"尚未开始的更正要等对应
+            # 句末块领出"）。
+            return None  # 缺块，等待补传
 
         # 主块正常发出；更正的激活发生在锚点块发出之后（见 _advance_cursor）
         return (
@@ -583,10 +651,13 @@ class BroadcastService:
                 (block_index + 1, bc["next_seq"] + 1, bc["id"]),
             )
 
-    def _refresh(self, bc: sqlite3.Row) -> sqlite3.Row:
-        return self.conn.execute(
-            "SELECT * FROM broadcasts WHERE id = ?", (bc["id"],)
-        ).fetchone()
+    @staticmethod
+    def _first_index_gap(indices: list[int]) -> int | None:
+        """已排序块号列表不满足 0..n-1 时返回首个缺失块号，否则 None。"""
+        for expected, actual in enumerate(indices):
+            if actual != expected:
+                return expected
+        return None
 
     def _is_finished_locked(self, bc: sqlite3.Row) -> bool:
         if not bc["sealed"] or bc["next_phase"] != "main":

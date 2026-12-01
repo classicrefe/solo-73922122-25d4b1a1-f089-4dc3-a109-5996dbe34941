@@ -39,7 +39,8 @@ class SealIn(BaseModel):
     expected_blocks: Optional[int] = Field(
         default=None,
         ge=0,
-        description="可选：声明主节目块总数，与已传数量不符则拒绝",
+        description="可选：声明主节目块总数。封口还要求块号从 0 起连续；"
+        "声明数与实传不符或存在缺块均返回 409，已传内容保留、可补传后再封口",
     )
 
 

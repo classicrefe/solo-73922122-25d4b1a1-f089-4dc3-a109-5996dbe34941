@@ -349,22 +349,146 @@ def test_upload_duplicate_and_seal_mismatch(client):
     assert r.status_code == 409
 
 
-def test_missing_block_gap_then_fill_continues(client):
+def test_empty_broadcast_cannot_be_sealed(client):
+    bid = _create(client, "empty-bc")
+    r = client.post(f"/broadcasts/{bid}/seal", json={})
+    assert r.status_code == 409
+    r = client.post(f"/broadcasts/{bid}/seal", json={"expected_blocks": 0})
+    assert r.status_code == 409
+    state = client.get(f"/broadcasts/{bid}").json()
+    assert state["sealed"] is False
+    # 传块后即可正常封口
+    _upload(client, bid, 0)
+    assert client.post(f"/broadcasts/{bid}/seal", json={}).status_code == 200
+
+
+def test_missing_block_gap_seal_rejected_but_uploads_kept(client):
     bid = _create(client, "gap-bc")
     _upload(client, bid, 0)
     _upload(client, bid, 2)  # 跳号上传允许，缺块 1
-    _seal(client, bid)
+
+    # 缺块时封口被拒（即使声明块数与实传数量相同）
+    r = client.post(f"/broadcasts/{bid}/seal", json={})
+    assert r.status_code == 409
+    r = client.post(f"/broadcasts/{bid}/seal", json={"expected_blocks": 2})
+    assert r.status_code == 409
+
+    # 拒绝后已传内容保留：状态仍未封口，两块仍在
+    state = client.get(f"/broadcasts/{bid}").json()
+    assert state["sealed"] is False
+    assert state["uploaded_main_blocks"] == 2
+
+    # 缺块处只报 waiting，不会越过缺块抢先领块
     assert _pull(client, bid, "r0").json()["seq"] == 0
     w = _pull(client, bid, "r1").json()
     assert w["status"] == "waiting" and w["last_seq"] == 0
-    # 封口后不能补传 → 新开一个播出演示补传续播
-    bid2 = _create(client, "gap-bc2")
-    _upload(client, bid2, 0)
-    assert _pull(client, bid2, "g0").json()["seq"] == 0
-    assert _pull(client, bid2, "g1").json()["status"] == "waiting"
-    _upload(client, bid2, 1)
-    body = _pull(client, bid2, "g1").json()  # 同请求号首次领到
+
+    # 仍可补传缺块，补齐后同一请求号首次领到补传块并续播
+    _upload(client, bid, 1)
+    body = _pull(client, bid, "r1").json()
     assert body["status"] == "audio" and body["seq"] == 1
+    assert body["block_index"] == 1
+    body = _pull(client, bid, "r2").json()
+    assert body["status"] == "audio" and body["seq"] == 2
+    assert body["block_index"] == 2
+    # 未封口：即使已传块全部领完也只能 waiting
+    assert _pull(client, bid, "r3").json()["status"] == "waiting"
+    # 块号连续后封口成功，声明块数须与实传相符（实传 3 块）
+    r = client.post(f"/broadcasts/{bid}/seal", json={"expected_blocks": 2})
+    assert r.status_code == 409
+    assert client.post(
+        f"/broadcasts/{bid}/seal", json={"expected_blocks": 3}
+    ).status_code == 200
+    end = _pull(client, bid, "r4").json()
+    assert end["status"] == "ended" and end["last_seq"] == 2
+
+
+def test_pending_correction_waits_for_anchor_sentence_end(client):
+    """挂在后面句末上的更正，不能在缺块等待时被抢先领到。"""
+    bid = _create(client, "gap-corr")
+    _upload(client, bid, 0)
+    _upload(client, bid, 2, end=True)  # 缺块 1；块 2 是句末
+
+    r = client.post(
+        f"/broadcasts/{bid}/corrections",
+        json={
+            "after_index": 2,
+            "blocks": [{"block_index": 0, "pcm_base64": tone_b64(900, 80)}],
+        },
+    )
+    assert r.status_code == 200
+
+    assert _pull(client, bid, "p0").json()["block_index"] == 0
+    # 轮到缺失主块 1：必须等待，更正尚未开始
+    w = _pull(client, bid, "p1")
+    assert w.json()["status"] == "waiting"
+
+    # 补齐块 1、块 3 后封口：顺序为主0 主1 主2(句末) 更正0 主3
+    _upload(client, bid, 1)
+    _upload(client, bid, 3)
+    _seal(client, bid)
+    got = _pull(client, bid, "p1").json()
+    assert got["block_index"] == 1 and got["kind"] == "main"
+    got = _pull(client, bid, "p2").json()
+    assert got["block_index"] == 2 and got["kind"] == "main"
+    got = _pull(client, bid, "p3").json()
+    assert got["kind"] == "correction" and got["block_index"] == 0
+    got = _pull(client, bid, "p4").json()
+    assert got["kind"] == "main" and got["block_index"] == 3
+    assert _pull(client, bid, "p5").json()["status"] == "ended"
+
+
+def test_early_correction_remaining_blocks_drained_without_reinsert(client, client_factory):
+    """提前开始（旧库迁移）的更正：余块先领完，回到句末不重复插播。"""
+    bid = _create(client, "early-corr")
+    _upload(client, bid, 0, end=True)
+    _upload(client, bid, 1)
+    r = client.post(
+        f"/broadcasts/{bid}/corrections",
+        json={
+            "after_index": 0,
+            "blocks": [
+                {"block_index": 0, "pcm_base64": tone_b64(700, 60)},
+                {"block_index": 1, "pcm_base64": tone_b64(750, 60)},
+            ],
+        },
+    )
+    cid = r.json()["correction_id"]
+    _seal(client, bid)
+    # 主块 0（句末）→ 激活更正 → 领走更正块 0
+    assert _pull(client, bid, "e0").json()["kind"] == "main"
+    first_corr = _pull(client, bid, "e1").json()
+    assert first_corr["kind"] == "correction" and first_corr["block_index"] == 0
+
+    state = client.get(f"/broadcasts/{bid}").json()
+    assert state["next_phase"] == "correction"
+
+    # 模拟重启：游标停在更正块 1；同请求号重放原字节原序号
+    client.__exit__(None, None, None)
+    client2 = client_factory()
+    replay = client2.post(
+        f"/broadcasts/{bid}/pull", json={"request_id": "e1"}
+    ).json()
+    assert replay["seq"] == first_corr["seq"] == 1
+    assert replay["pcm_base64"] == first_corr["pcm_base64"]
+
+    # 余块先领完
+    rest = client2.post(
+        f"/broadcasts/{bid}/pull", json={"request_id": "e2"}
+    ).json()
+    assert rest["kind"] == "correction" and rest["block_index"] == 1
+    assert rest["correction_id"] == cid
+    # 接回主节目：不会在句末处重复插播
+    back = client2.post(
+        f"/broadcasts/{bid}/pull", json={"request_id": "e3"}
+    ).json()
+    assert back["kind"] == "main" and back["block_index"] == 1
+    assert client2.post(
+        f"/broadcasts/{bid}/pull", json={"request_id": "e4"}
+    ).json()["status"] == "ended"
+    # 更正只播了一次（2 块），主 2 块，共 4 个音频回执
+    state = client2.get(f"/broadcasts/{bid}").json()
+    assert state["next_seq"] == 4 and state["next_phase"] == "main"
 
 
 # ---------- 重启持久化 ----------------------------------------------------
@@ -525,3 +649,236 @@ def test_withdraw_races_with_first_pull(client):
         assert state["withdrawn"] is True
     else:
         assert state["withdrawn"] is False
+
+
+# ---------- 升级迁移：旧库错封场次 ---------------------------------------
+
+def _seed_legacy_db(db_path):
+    """用裸 SQLite 造出"旧版本"库：建表后手工塞入旧语义数据。"""
+    import sqlite3
+
+    from app.db import SCHEMA
+    from conftest import tone_bytes
+
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(SCHEMA)
+    pcm0 = sqlite3.Binary(tone_bytes(300, 100))
+    pcm2 = sqlite3.Binary(tone_bytes(500, 100))
+
+    # 错封场次：只传块 0、2（缺块 1），旧版本按块数封口
+    conn.execute(
+        "INSERT INTO broadcasts(id, sealed, expected_blocks, withdrawn,"
+        " next_phase, next_main_idx, next_corr_row, next_corr_block, next_seq)"
+        " VALUES ('legacy-gap', 1, 2, 0, 'main', 1, NULL, 0, 1)"
+    )
+    conn.execute(
+        "INSERT INTO blocks(broadcast_id, block_index, pcm, is_sentence_end, created_seq)"
+        " VALUES ('legacy-gap', 0, ?, 0, 1)",
+        (pcm0,),
+    )
+    conn.execute(
+        "INSERT INTO blocks(broadcast_id, block_index, pcm, is_sentence_end, created_seq)"
+        " VALUES ('legacy-gap', 2, ?, 1, 2)",
+        (pcm2,),
+    )
+    # 旧进程已用请求号 old-req-0 发过块 0，回执落库
+    conn.execute(
+        "INSERT INTO deliveries(broadcast_id, request_id, seq, pcm, kind,"
+        " block_index, is_sentence_end, correction_id)"
+        " VALUES ('legacy-gap', 'old-req-0', 0, ?, 'main', 0, 0, NULL)",
+        (pcm0,),
+    )
+    # 挂在块 2（句末）后的更正，旧库里从未开始
+    conn.execute(
+        "INSERT INTO corrections(broadcast_id, after_index, submitted_seq, state)"
+        " VALUES ('legacy-gap', 2, 3, 'pending')"
+    )
+    conn.execute(
+        "INSERT INTO correction_blocks(correction_id, block_index, pcm, is_sentence_end)"
+        " VALUES (1, 0, ?, 0)",
+        (sqlite3.Binary(tone_bytes(900, 80)),),
+    )
+
+    # 对照 1：块号连续的合法封口，迁移不得改动
+    conn.execute(
+        "INSERT INTO broadcasts(id, sealed, expected_blocks, withdrawn,"
+        " next_phase, next_main_idx, next_corr_row, next_corr_block, next_seq)"
+        " VALUES ('legacy-ok', 1, 1, 0, 'main', 0, NULL, 0, 0)"
+    )
+    conn.execute(
+        "INSERT INTO blocks(broadcast_id, block_index, pcm, is_sentence_end, created_seq)"
+        " VALUES ('legacy-ok', 0, ?, 1, 1)",
+        (pcm0,),
+    )
+
+    # 对照 2：已撤回的错封场次，迁移不应触碰
+    conn.execute(
+        "INSERT INTO broadcasts(id, sealed, expected_blocks, withdrawn,"
+        " next_phase, next_main_idx, next_corr_row, next_corr_block, next_seq)"
+        " VALUES ('legacy-gone', 1, 1, 1, 'main', 0, NULL, 0, 0)"
+    )
+
+    # 错封 + 更正已提前开始（active）且还有余块的场次
+    conn.execute(
+        "INSERT INTO broadcasts(id, sealed, expected_blocks, withdrawn,"
+        " next_phase, next_main_idx, next_corr_row, next_corr_block, next_seq)"
+        " VALUES ('legacy-active', 1, 2, 0, 'correction', 1, 2, 1, 2)"
+    )
+    conn.execute(
+        "INSERT INTO blocks(broadcast_id, block_index, pcm, is_sentence_end, created_seq)"
+        " VALUES ('legacy-active', 0, ?, 1, 1)",
+        (pcm0,),
+    )
+    conn.execute(
+        "INSERT INTO blocks(broadcast_id, block_index, pcm, is_sentence_end, created_seq)"
+        " VALUES ('legacy-active', 2, ?, 0, 2)",
+        (pcm2,),
+    )
+    conn.execute(
+        "INSERT INTO corrections(id, broadcast_id, after_index, submitted_seq, state)"
+        " VALUES (2, 'legacy-active', 0, 3, 'active')"
+    )
+    conn.execute(
+        "INSERT INTO correction_blocks(correction_id, block_index, pcm, is_sentence_end)"
+        " VALUES (2, 0, ?, 0)",
+        (sqlite3.Binary(tone_bytes(700, 60)),),
+    )
+    conn.execute(
+        "INSERT INTO correction_blocks(correction_id, block_index, pcm, is_sentence_end)"
+        " VALUES (2, 1, ?, 0)",
+        (sqlite3.Binary(tone_bytes(750, 60)),),
+    )
+    # 旧回执：主块 0（seq0）、更正块 0（seq1）
+    conn.execute(
+        "INSERT INTO deliveries(broadcast_id, request_id, seq, pcm, kind,"
+        " block_index, is_sentence_end, correction_id)"
+        " VALUES ('legacy-active', 'a-req-1', 1, ?, 'correction', 0, 0, 2)",
+        (sqlite3.Binary(tone_bytes(700, 60)),),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_legacy_gap_seal_reopened_and_can_finish_in_place(db_path, client_factory):
+    _seed_legacy_db(db_path)
+    client = client_factory()  # 打开即执行迁移
+
+    state = client.get("/broadcasts/legacy-gap").json()
+    # 错封场次升级后显示为未封口，已传内容保留
+    assert state["sealed"] is False
+    assert state["uploaded_main_blocks"] == 2
+    assert state["next_main_index"] == 1
+
+    # 旧请求号仍返回原字节与原序号
+    replay = client.post(
+        "/broadcasts/legacy-gap/pull", json={"request_id": "old-req-0"}
+    ).json()
+    assert replay["status"] == "audio" and replay["seq"] == 0
+    assert replay["block_index"] == 0 and replay["kind"] == "main"
+
+    # 缺块处等待，pending 更正不被抢先
+    w = client.post(
+        "/broadcasts/legacy-gap/pull", json={"request_id": "new-1"}
+    ).json()
+    assert w["status"] == "waiting" and w["last_seq"] == 0
+
+    # 原场次补齐缺块后再封口，续播：主1 主2 更正0 → ended
+    _upload(client, "legacy-gap", 1)
+    assert client.post(
+        "/broadcasts/legacy-gap/seal", json={}
+    ).status_code == 200
+    got = client.post(
+        "/broadcasts/legacy-gap/pull", json={"request_id": "new-1"}
+    ).json()
+    assert got["seq"] == 1 and got["block_index"] == 1 and got["kind"] == "main"
+    got = client.post(
+        "/broadcasts/legacy-gap/pull", json={"request_id": "new-2"}
+    ).json()
+    assert got["block_index"] == 2 and got["kind"] == "main"
+    got = client.post(
+        "/broadcasts/legacy-gap/pull", json={"request_id": "new-3"}
+    ).json()
+    assert got["kind"] == "correction" and got["block_index"] == 0
+    end = client.post(
+        "/broadcasts/legacy-gap/pull", json={"request_id": "new-4"}
+    ).json()
+    assert end["status"] == "ended" and end["last_seq"] == 3
+
+    # 迁移留痕
+    kinds = [
+        e["kind"]
+        for e in client.get("/broadcasts/legacy-gap/events?limit=20").json()
+    ]
+    assert "legacy_seal_reopened" in kinds
+
+    # 对照：合法封口保持，已撤回场次保持撤回
+    assert client.get("/broadcasts/legacy-ok").json()["sealed"] is True
+    gone = client.get("/broadcasts/legacy-gone").json()
+    assert gone["sealed"] is True and gone["withdrawn"] is True
+
+
+def test_legacy_active_correction_drains_then_resumes_without_reinsert(
+    db_path, client_factory
+):
+    _seed_legacy_db(db_path)
+    client = client_factory()
+
+    # 迁移后仍是未封口 + correction 阶段（余块待领）
+    state = client.get("/broadcasts/legacy-active").json()
+    assert state["sealed"] is False
+    assert state["next_phase"] == "correction"
+
+    # 旧请求号重放：原字节、原序号
+    replay = client.post(
+        "/broadcasts/legacy-active/pull", json={"request_id": "a-req-1"}
+    ).json()
+    assert replay["seq"] == 1 and replay["kind"] == "correction"
+
+    # 有余块先领完
+    rest = client.post(
+        "/broadcasts/legacy-active/pull", json={"request_id": "a-req-2"}
+    ).json()
+    assert rest["seq"] == 2 and rest["kind"] == "correction"
+    assert rest["block_index"] == 1 and rest["correction_id"] == 2
+
+    # 回到主节目，缺块 1 等待；不会在句末 0 处重复插播
+    w = client.post(
+        "/broadcasts/legacy-active/pull", json={"request_id": "a-req-3"}
+    ).json()
+    assert w["status"] == "waiting" and w["last_seq"] == 2
+    state = client.get("/broadcasts/legacy-active").json()
+    assert state["next_phase"] == "main" and state["next_main_index"] == 1
+
+    # 补齐并封口，领走最后的主块 2
+    _upload(client, "legacy-active", 1)
+    assert client.post(
+        "/broadcasts/legacy-active/seal", json={}
+    ).status_code == 200
+    got = client.post(
+        "/broadcasts/legacy-active/pull", json={"request_id": "a-req-3"}
+    ).json()
+    assert got["seq"] == 3 and got["block_index"] == 1
+    got = client.post(
+        "/broadcasts/legacy-active/pull", json={"request_id": "a-req-4"}
+    ).json()
+    assert got["seq"] == 4 and got["block_index"] == 2
+    assert client.post(
+        "/broadcasts/legacy-active/pull", json={"request_id": "a-req-5"}
+    ).json()["status"] == "ended"
+
+
+def test_migration_is_idempotent_across_restarts(db_path, client_factory):
+    _seed_legacy_db(db_path)
+    first = client_factory()
+    assert first.get("/broadcasts/legacy-gap").json()["sealed"] is False
+    first.__exit__(None, None, None)
+    second = client_factory()  # 再开一次：迁移幂等
+    assert second.get("/broadcasts/legacy-gap").json()["sealed"] is False
+    reopened = [
+        e
+        for e in second.get(
+            "/broadcasts/legacy-gap/events?limit=50"
+        ).json()
+        if e["kind"] == "legacy_seal_reopened"
+    ]
+    assert len(reopened) == 1
